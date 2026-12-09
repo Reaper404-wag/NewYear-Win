@@ -1,5 +1,6 @@
 use crate::draw::{Canvas, Damage, Visibility, snow};
 use crate::settings::Effects;
+use crate::startup;
 use crate::snow::{Ledge, Obstacle, Pointer, Rect, Scene};
 use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
@@ -32,8 +33,13 @@ const PLOW: u32 = 3;
 const QUIT: u32 = 4;
 const TOGGLE_TRACKS: u32 = 5;
 const TOGGLE_GUSTS: u32 = 6;
+const TOGGLE_GARLANDS: u32 = 7;
+const TOGGLE_THROWS: u32 = 8;
+const TOGGLE_STARTUP: u32 = 9;
 const TRACKS_BIT: u32 = 1;
 const GUSTS_BIT: u32 = 2;
+const GARLANDS_BIT: u32 = 4;
+const THROWS_BIT: u32 = 8;
 
 static COMMAND: AtomicU32 = AtomicU32::new(0);
 static RELOAD_DISPLAY: AtomicBool = AtomicBool::new(false);
@@ -45,7 +51,7 @@ static GRAB_RELEASE: AtomicBool = AtomicBool::new(false);
 static PAUSED: AtomicBool = AtomicBool::new(false);
 static GEOMETRY_DIRTY: AtomicBool = AtomicBool::new(true);
 static FRAME_RATE: AtomicU32 = AtomicU32::new(30);
-static EFFECT_FLAGS: AtomicU32 = AtomicU32::new(TRACKS_BIT|GUSTS_BIT);
+static EFFECT_FLAGS: AtomicU32 = AtomicU32::new(TRACKS_BIT|GUSTS_BIT|GARLANDS_BIT|THROWS_BIT);
 
 thread_local! {
     static HANDLES: RefCell<Vec<Rect>> = const { RefCell::new(Vec::new()) };
@@ -103,6 +109,8 @@ unsafe fn menu(hwnd: HWND) {
             for (id,bit,text) in [
                 (TOGGLE_TRACKS,TRACKS_BIT,"Следы на снегу"),
                 (TOGGLE_GUSTS,GUSTS_BIT,"Порывы ветра"),
+                (TOGGLE_GARLANDS,GARLANDS_BIT,"Гирлянды снеговиков"),
+                (TOGGLE_THROWS,THROWS_BIT,"Броски снежков"),
             ] {
                 let check = if enabled&bit!=0 {MF_CHECKED} else {MF_UNCHECKED};
                 AppendMenuW(effects,MF_STRING|check,id as usize,wide(text).as_ptr());
@@ -111,6 +119,9 @@ unsafe fn menu(hwnd: HWND) {
                 DestroyMenu(effects);
             }
         }
+        let startup_check = if startup::enabled() {MF_CHECKED} else {MF_UNCHECKED};
+        AppendMenuW(menu,MF_STRING|startup_check,TOGGLE_STARTUP as usize,
+                    wide("Запускать вместе с Windows").as_ptr());
         AppendMenuW(menu,MF_SEPARATOR,0,null());
         AppendMenuW(menu,MF_STRING,QUIT as usize,wide("Выход").as_ptr());
         let mut point: POINT = zeroed();
@@ -630,6 +641,7 @@ pub fn run(report: Option<PathBuf>, initial_fps: u32) -> io::Result<()> {
         return Err(io::Error::other("Choose 30, 60 or 120 FPS"));
     }
     FRAME_RATE.store(initial_fps,Relaxed);
+    let startup_launch = std::env::args_os().any(|arg|arg=="--startup");
     let mut effects = if report.is_some() { Effects::default() } else { Effects::load() };
     update_effect_flags(effects);
     unsafe {
@@ -642,7 +654,7 @@ pub fn run(report: Option<PathBuf>, initial_fps: u32) -> io::Result<()> {
         let existing = FindWindowW(host_name.as_ptr(),title.as_ptr());
         if !existing.is_null() {
             if report.is_some() { return Err(io::Error::other("Desktop Snow is already running")); }
-            PostMessageW(existing,OPEN_MENU,0,0);
+            if !startup_launch { PostMessageW(existing,OPEN_MENU,0,0); }
             return Ok(());
         }
         for name in [&host_name,&overlay_name] {
@@ -659,14 +671,14 @@ pub fn run(report: Option<PathBuf>, initial_fps: u32) -> io::Result<()> {
         RELOAD_TRAY.store(!tray_visible,Relaxed);
         TASKBAR_CREATED.store(RegisterWindowMessageW(wide("TaskbarCreated").as_ptr()),Relaxed);
         let hook = SetWindowsHookExW(WH_MOUSE_LL,Some(mouse_hook),instance,0);
-        if hook.is_null() && report.is_none() {
+        if hook.is_null() && report.is_none() && !startup_launch {
             return Err(io::Error::last_os_error());
         }
         struct Hook(HHOOK);
         impl Drop for Hook {
             fn drop(&mut self) { if !self.0.is_null() { unsafe { UnhookWindowsHookEx(self.0); } } }
         }
-        let _hook = Hook(hook);
+        let mut hook = Hook(hook);
         let geometry_hook = SetWinEventHook(
             EVENT_OBJECT_LOCATIONCHANGE,EVENT_OBJECT_LOCATIONCHANGE,null_mut(),Some(geometry_changed),
             0,0,WINEVENT_OUTOFCONTEXT|WINEVENT_SKIPOWNPROCESS,
@@ -699,6 +711,7 @@ pub fn run(report: Option<PathBuf>, initial_fps: u32) -> io::Result<()> {
         let mut max_windows = 0;
         let mut rounded_windows = 0;
         let mut last_tray_retry = start;
+        let mut last_hook_retry = start;
 
         loop {
             let mut message: MSG = zeroed();
@@ -722,6 +735,10 @@ pub fn run(report: Option<PathBuf>, initial_fps: u32) -> io::Result<()> {
                 RELOAD_TRAY.store(!tray_visible,Relaxed);
                 last_tray_retry = now;
             }
+            if startup_launch && hook.0.is_null() && last_hook_retry+Duration::from_secs(2)<=now {
+                hook.0 = SetWindowsHookExW(WH_MOUSE_LL,Some(mouse_hook),instance,0);
+                last_hook_retry = now;
+            }
             match COMMAND.swap(0,Relaxed) {
                 QUIT => break,
                 PAUSE => {
@@ -741,15 +758,26 @@ pub fn run(report: Option<PathBuf>, initial_fps: u32) -> io::Result<()> {
                 }
                 CLEAR => { for screen in &mut renderers { screen.scene.clear(); } }
                 PLOW => { for screen in &mut renderers { screen.scene.plow_now(); } }
-                command @ (TOGGLE_TRACKS|TOGGLE_GUSTS) => {
-                    if command==TOGGLE_TRACKS { effects.tracks = !effects.tracks; }
-                    else { effects.gusts = !effects.gusts; }
+                command @ (TOGGLE_TRACKS|TOGGLE_GUSTS|TOGGLE_GARLANDS|TOGGLE_THROWS) => {
+                    let setting = match command {
+                        TOGGLE_TRACKS => &mut effects.tracks,
+                        TOGGLE_GUSTS => &mut effects.gusts,
+                        TOGGLE_GARLANDS => &mut effects.garlands,
+                        _ => &mut effects.throws,
+                    };
+                    *setting = !*setting;
                     update_effect_flags(effects);
                     for screen in &mut renderers { screen.scene.set_effects(effects); }
                     if report.is_none() && let Err(error) = effects.save() {
                         show_error(&format!("Не удалось сохранить настройки эффектов. {error}"));
                     }
                     frame_at = now;
+                }
+                TOGGLE_STARTUP => {
+                    let changed = if startup::enabled() {startup::disable()} else {startup::enable().map(|_|())};
+                    if let Err(error) = changed {
+                        show_error(&format!("Не удалось изменить автозапуск. {error}"));
+                    }
                 }
                 rate if FRAME_RATES.contains(&rate) => {
                     FRAME_RATE.store(rate,Relaxed);
@@ -807,7 +835,7 @@ pub fn run(report: Option<PathBuf>, initial_fps: u32) -> io::Result<()> {
                         "peak_dib_mib={:.2}\nframes={}\nrender_fps={:.2}\nframe_mean_ms={:.3}\nframe_p95_ms={:.3}\n",
                         "cpu_one_logical_core_pct={:.2}\nworking_set_mib={:.2}\nprivate_mib={:.2}\n",
                     ),
-                    formats.join(","),tray_visible,!hook.is_null(),max_windows,max_surfaces,
+                    formats.join(","),tray_visible,!hook.0.is_null(),max_windows,max_surfaces,
                     !geometry_hook.is_null(),event_layouts,
                     rounded_windows,initial_fps,
                     max_bytes as f64/1_048_576.0,count,count as f64/elapsed,average,p95,cpu,
@@ -893,6 +921,7 @@ pub fn run(report: Option<PathBuf>, initial_fps: u32) -> io::Result<()> {
 }
 
 fn update_effect_flags(effects: Effects) {
-    let flags = u32::from(effects.tracks)*TRACKS_BIT | u32::from(effects.gusts)*GUSTS_BIT;
+    let flags = u32::from(effects.tracks)*TRACKS_BIT | u32::from(effects.gusts)*GUSTS_BIT
+        | u32::from(effects.garlands)*GARLANDS_BIT | u32::from(effects.throws)*THROWS_BIT;
     EFFECT_FLAGS.store(flags,Relaxed);
 }

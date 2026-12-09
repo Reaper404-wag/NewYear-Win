@@ -5,6 +5,8 @@ mod settings;
 mod snow;
 mod studio;
 #[cfg(windows)]
+mod startup;
+#[cfg(windows)]
 mod windows;
 
 fn main() {
@@ -25,6 +27,8 @@ fn main() {
             args.get(2).and_then(|rate|rate.to_str()).and_then(|rate|rate.parse().ok()).unwrap_or(30),
         ),
         #[cfg(windows)]
+        Some("--install") => startup::install_and_start(),
+        #[cfg(windows)]
         _ => windows::run(None,30),
         #[cfg(not(windows))]
         _ => Err(std::io::Error::other("Desktop Snow requires Windows")),
@@ -34,7 +38,7 @@ fn main() {
             let _ = std::fs::write(path, format!("Desktop Snow: {error}\n"));
         }
         #[cfg(windows)]
-        if args.is_empty() {
+        if args.is_empty() || args.first().is_some_and(|argument|argument=="--install") {
             windows::show_error(&error.to_string());
         }
         eprintln!("Desktop Snow: {error}");

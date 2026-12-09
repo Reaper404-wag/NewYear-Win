@@ -74,7 +74,7 @@ pub fn benchmark_effects(path: &Path) -> io::Result<()> {
     let mut report = String::new();
     for enabled in [false,true] {
         let mut scene = Scene::new(width,height,0x4bec);
-        scene.set_effects(Effects{tracks:enabled,gusts:enabled});
+        scene.set_effects(Effects{tracks:enabled,gusts:enabled,..Effects::default()});
         prime(&mut scene,&windows);
         scene.studio_snowman(width as f32*0.25,(height-51) as f32,4);
         let mut pixels = vec![0u32;(width*height) as usize];

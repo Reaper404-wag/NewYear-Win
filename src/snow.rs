@@ -259,6 +259,7 @@ pub struct Stack {
     pub radii: [f32; 3],
     pub count: usize,
     pub held: bool,
+    thrown: bool,
     vx: f32,
     vy: f32,
     support: usize,
@@ -266,7 +267,7 @@ pub struct Stack {
 
 impl Stack {
     fn ball(x: f32, bottom: f32, radius: f32, held: bool) -> Self {
-        Self { x, y: bottom, radii: [radius, 0.0, 0.0], count: 1, held,
+        Self { x, y: bottom, radii: [radius, 0.0, 0.0], count: 1, held, thrown:false,
                vx: 0.0, vy: 0.0, support: 0 }
     }
 
@@ -323,6 +324,7 @@ pub struct Scene {
     budget: usize,
     accumulated: f32,
     grabbed_mass: f32,
+    hand_velocity: (f32,f32),
     relaxed: f32,
     previous_banks: Vec<Bank>,
 }
@@ -337,7 +339,8 @@ impl Scene {
             stacks: Vec::with_capacity(MAX_STACKS), plow: None, clock: 0.0,
             gust:0.0, effects:Effects::default(),
             gust_timer:80.0+(seed%24) as f32, gust_direction:1.0, gust_cleared_edge:false,
-            rng: Random::new(seed), budget, accumulated: 0.0, grabbed_mass: 0.0, relaxed: 0.0,
+            rng: Random::new(seed), budget, accumulated: 0.0, grabbed_mass: 0.0,
+            hand_velocity:(0.0,0.0), relaxed: 0.0,
             previous_banks: Vec::new(),
         }
     }
@@ -540,6 +543,7 @@ impl Scene {
             other.stacks.push(stack);
         }
         other.grabbed_mass += mem::take(&mut self.grabbed_mass);
+        other.hand_velocity = mem::take(&mut self.hand_velocity);
         true
     }
 
@@ -548,6 +552,7 @@ impl Scene {
         self.stacks.clear();
         self.plow = None;
         self.grabbed_mass = 0.0;
+        self.hand_velocity = (0.0,0.0);
         for bank in &mut self.banks {
             bank.levels.fill(0.0);
             bank.tracks.clear();
@@ -604,10 +609,18 @@ impl Scene {
     }
 
     pub fn gesture(&mut self, p: Pointer, dt: f32) {
+        if p.press { self.hand_velocity = (0.0,0.0); }
+        let moving = (p.dx*p.dx+p.dy*p.dy).sqrt();
+        if self.effects.throws && (p.down || (p.release && moving>1.0)) {
+            let weight = dt/(0.032+dt);
+            self.hand_velocity.0 += ((p.dx/dt).clamp(-2200.0,2200.0)-self.hand_velocity.0)*weight;
+            self.hand_velocity.1 += ((p.dy/dt).clamp(-2200.0,2200.0)-self.hand_velocity.1)*weight;
+        }
         if p.press && p.visible
             && let Some(s) = self.stacks.iter_mut().rev().find(|s| s.count < 3 && s.hit(p.x,p.y,5.0))
         {
             s.held = true;
+            s.thrown = false;
             s.support = 0;
             s.vx = 0.0;
             s.vy = 0.0;
@@ -619,7 +632,6 @@ impl Scene {
             s.y = p.y+s.radii[0]*0.55;
             constrain_stack(s,self.width,self.height);
         }
-        let moving = (p.dx*p.dx+p.dy*p.dy).sqrt();
         if p.down && p.visible && moving>0.65 {
                 // Sample along the gesture, so a quick sweep crosses narrow ledges too.
                 let samples = ((moving/7.0) as usize).clamp(1,10);
@@ -651,7 +663,19 @@ impl Scene {
         }
         if p.release || (!p.down && self.stacks.iter().any(|s| s.held)) {
             self.grabbed_mass = 0.0;
+            let (vx,vy) = mem::take(&mut self.hand_velocity);
             if let Some(i) = self.stacks.iter().position(|s| s.held) {
+                if self.effects.throws && p.release && p.visible && self.stacks[i].count==1
+                    && (vx*vx+vy*vy)>=570.0*570.0
+                {
+                    let ball = &mut self.stacks[i];
+                    ball.held = false;
+                    ball.thrown = true;
+                    ball.support = 0;
+                    ball.vx = (vx*0.74).clamp(-1020.0,1020.0);
+                    ball.vy = (vy*0.58-125.0).clamp(-720.0,380.0);
+                    return;
+                }
                 let grabbed = &self.stacks[i];
                 let base = self.stacks.iter().enumerate().filter(|(j,s)|
                     *j != i && !s.held && s.count+grabbed.count <= 3
@@ -673,7 +697,7 @@ impl Scene {
                 }
             }
         }
-        if p.visible && moving/dt > 1050.0 {
+        if p.visible && !p.down && !p.release && moving/dt>1050.0 {
             let mut i = 0;
             while i < self.stacks.len() {
                 let s = &self.stacks[i];
@@ -682,20 +706,101 @@ impl Scene {
                 );
                 if hit {
                     let stack = self.stacks.swap_remove(i);
-                    for (x,y,r) in stack.circles() {
-                        for _ in 0..10 {
-                            if self.chunks.len() >= MAX_DEBRIS { break; }
-                            self.chunks.push(Chunk {
-                                x: x+self.rng.range(-r*0.65,r*0.65), y: y+self.rng.range(-r*0.6,r*0.6),
-                                radius: self.rng.range(1.6,(r*0.4).max(2.2)),
-                                vx: self.rng.range(-125.0,125.0)+(p.dx/dt*0.08).clamp(-130.0,130.0),
-                                vy: self.rng.range(-134.0,-29.0), life: 4.0, mass: 0.93,
-                            });
-                        }
-                    }
+                    self.burst(&stack,(p.dx/dt*0.08).clamp(-130.0,130.0));
                 } else { i += 1; }
             }
         }
+    }
+
+    fn burst(&mut self,stack: &Stack,kick: f32) {
+        for (x,y,r) in stack.circles() {
+            for _ in 0..10 {
+                if self.chunks.len()>=MAX_DEBRIS { return; }
+                self.chunks.push(Chunk {
+                    x:x+self.rng.range(-r*0.65,r*0.65),y:y+self.rng.range(-r*0.6,r*0.6),
+                    radius:self.rng.range(1.6,(r*0.40).max(2.2)),
+                    vx:self.rng.range(-125.0,125.0)+kick,
+                    vy:self.rng.range(-134.0,-29.0),life:4.0,mass:0.93,
+                });
+            }
+        }
+    }
+
+    fn move_projectiles(&mut self,dt: f32) {
+        let mut i = 0;
+        while i<self.stacks.len() {
+            if !self.stacks[i].thrown { i+=1; continue; }
+            let ball = &mut self.stacks[i];
+            let radius = ball.radii[0];
+            let old = (ball.x,ball.y-radius);
+            ball.vy = (ball.vy+420.0*dt).min(770.0);
+            let next = (old.0+ball.vx*dt,old.1+ball.vy*dt);
+            let kinetic = ball.vx;
+            let mut first = self.obstacles.iter().filter(|o|o.kind==Ledge::Window)
+                .filter_map(|window|window_impact(*window,old,next,radius))
+                .min_by(f32::total_cmp).map(|time|(time,None));
+            for (j,stack) in self.stacks.iter().enumerate().filter(|(_,s)|s.count==3) {
+                for (x,y,r) in stack.circles() {
+                    if let Some(time) = circle_impact(old,next,(x,y),radius+r)
+                        && first.is_none_or(|(earlier,_)|time<earlier)
+                    {
+                        first = Some((time,Some(j)));
+                    }
+                }
+            }
+            let landing = self.banks.iter().filter(|bank|bank.kind!=Ledge::Window)
+                .find_map(|bank| {
+                    if !bank.supports(next.0) { return None; }
+                    let y = bank.top(next.0)-bank.depth(next.0)*0.63-radius;
+                    (old.1<=y && next.1>=y && next.1>old.1)
+                        .then(|| ((y-old.1)/(next.1-old.1),bank.id,y+radius))
+                });
+            if let Some((time,target)) = first
+                && landing.is_none_or(|(floor,_,_)|time<=floor)
+            {
+                let mut projectile = self.stacks.swap_remove(i);
+                projectile.x = old.0+(next.0-old.0)*time;
+                projectile.y = old.1+(next.1-old.1)*time+radius;
+                if let Some(index) = target {
+                    let remaining = self.stacks.len();
+                    let moved_index = if index==remaining {i} else {index};
+                    let snowman = self.stacks.remove(moved_index);
+                    self.burst(&snowman,(kinetic*0.25).clamp(-185.0,185.0));
+                    if moved_index<i { i-=1; }
+                }
+                let kick = if target.is_some() {kinetic*0.18} else {-kinetic*0.17};
+                self.burst(&projectile,kick.clamp(-165.0,165.0));
+                continue;
+            }
+            let ball = &mut self.stacks[i];
+            ball.x = next.0;
+            ball.y = next.1+radius;
+            if let Some((_,support,bottom)) = landing {
+                ball.y = bottom;
+                ball.support = support;
+                ball.vy = 0.0;
+                ball.vx *= 0.37;
+                ball.thrown = false;
+            } else if ball.y>=self.height as f32-1.0 {
+                ball.thrown = false;
+            }
+            constrain_stack(ball,self.width,self.height);
+            i+=1;
+        }
+    }
+
+    pub fn garlands(&self) -> impl Iterator<Item = ((f32,f32),(f32,f32))> + '_ {
+        self.stacks.iter().filter(|s|self.effects.garlands && s.count==3 && !s.held)
+            .filter_map(|left| {
+                let (_,y,r) = left.circles().nth(1)?;
+                let right = self.stacks.iter().filter(|s| {
+                    let distance = s.x-left.x;
+                    s.count==3 && !s.held && (46.0..=235.0).contains(&distance)
+                        && (s.y-left.y).abs()<=45.0
+                }).min_by(|a,b|a.x.total_cmp(&b.x))?;
+                let (_,other_y,other_r) = right.circles().nth(1)?;
+                Some(((left.x+r*0.88,y-r*0.22),(right.x-other_r*0.88,other_y-other_r*0.22)))
+            })
     }
 
     fn trace_pointer(&mut self,p: Pointer) {
@@ -817,6 +922,7 @@ impl Scene {
         }
 
         for s in &mut self.stacks {
+            if s.thrown { continue; }
             if s.held {
                 constrain_stack(s,self.width,self.height);
                 continue;
@@ -856,6 +962,7 @@ impl Scene {
             }
             constrain_stack(s,self.width,self.height);
         }
+        if self.stacks.iter().any(|s|s.thrown) { self.move_projectiles(dt); }
 
         let mut i = 0;
         while i < self.chunks.len() {
@@ -982,6 +1089,59 @@ fn constrain_stack(stack: &mut Stack, width: i32, height: i32) {
         stack.y = bottom;
         stack.vy = 0.0;
     }
+}
+
+fn circle_impact(from: (f32,f32),to: (f32,f32),center: (f32,f32),r: f32) -> Option<f32> {
+    let (x,y) = (from.0-center.0,from.1-center.1);
+    let (dx,dy) = (to.0-from.0,to.1-from.1);
+    let a = dx*dx+dy*dy;
+    let b = x*dx+y*dy;
+    let c = x*x+y*y-r*r;
+    if c<=0.0 { return (b<0.0).then_some(0.0); }
+    let discriminant = b*b-a*c;
+    if a<0.0001 || discriminant<0.0 { return None; }
+    let time = (-b-discriminant.sqrt())/a;
+    (0.0..=1.0).contains(&time).then_some(time)
+}
+
+fn rectangle_impact(from: (f32,f32),to: (f32,f32),bounds: (f32,f32,f32,f32)) -> Option<f32> {
+    let mut enter = -f32::INFINITY;
+    let mut exit = f32::INFINITY;
+    for (a,b,low,high) in [(from.0,to.0,bounds.0,bounds.2),(from.1,to.1,bounds.1,bounds.3)] {
+        let delta = b-a;
+        if delta.abs()<0.0001 {
+            if a<low || a>high { return None; }
+            continue;
+        }
+        let first = (low-a)/delta;
+        let last = (high-a)/delta;
+        enter = enter.max(first.min(last));
+        exit = exit.min(first.max(last));
+    }
+    (enter>=0.0 && enter<=exit && enter<=1.0).then_some(enter)
+}
+
+fn window_impact(window: Obstacle,from: (f32,f32),to: (f32,f32),r: f32) -> Option<f32> {
+    let rect = window.rect;
+    let (l,t,h,b) = (rect.x0 as f32,rect.y0 as f32,rect.x1 as f32,rect.y1 as f32);
+    if from.0.min(to.0)>h+r || from.0.max(to.0)<l-r
+        || from.1.min(to.1)>b+r || from.1.max(to.1)<t-r { return None; }
+    let corner = window.radius as f32;
+    let clearance = |point: (f32,f32)| {
+        let x = (point.0-(l+h)*0.5).abs()-((h-l)*0.5-corner);
+        let y = (point.1-(t+b)*0.5).abs()-((b-t)*0.5-corner);
+        (x.max(0.0).powi(2)+y.max(0.0).powi(2)).sqrt()+x.max(y).min(0.0)-corner-r
+    };
+    let initial = clearance(from);
+    if initial<=0.0 && clearance(to)<initial { return Some(0.0); }
+    let (left,right,top,bottom) = (l+corner,h-corner,t+corner,b-corner);
+    let straight = [
+        rectangle_impact(from,to,(left,t-r,right,b+r)),
+        rectangle_impact(from,to,(l-r,top,h+r,bottom)),
+    ];
+    let rounded = [(left,top),(right,top),(left,bottom),(right,bottom)].into_iter()
+        .map(|center|circle_impact(from,to,center,corner+r));
+    straight.into_iter().chain(rounded).flatten().min_by(f32::total_cmp)
 }
 
 fn floor(banks: &[Bank], x: f32, start: f32, end: f32) -> Option<(usize,f32)> {
@@ -1215,14 +1375,14 @@ mod tests {
         for _ in 0..37 { bank.age_tracks(); }
         assert!(bank.tracks.is_empty());
         scene.trace_pointer(pointer);
-        scene.set_effects(Effects{tracks:false,gusts:true});
+        scene.set_effects(Effects{tracks:false,..Effects::default()});
         scene.step(1.0/60.0,pointer);
         assert!(scene.banks.iter().all(|b|b.tracks.is_empty()));
         scene.studio_start_gust();
         for _ in 0..50 { scene.advance_gust(1.0/30.0); }
         assert!(scene.gust.abs()>50.0);
         assert!(!scene.chunks.is_empty());
-        scene.set_effects(Effects{tracks:true,gusts:false});
+        scene.set_effects(Effects{gusts:false,..Effects::default()});
         assert_eq!(scene.gust,0.0);
         scene.studio_start_gust();
         for _ in 0..50 { scene.advance_gust(1.0/30.0); }
@@ -1247,5 +1407,65 @@ mod tests {
                 assert_eq!(bank.exposed(i),expected,"bank {} cell {i}",bank.id);
             }
         }
+    }
+
+    #[test]
+    fn quick_visible_release_throws_and_slow_release_places_the_ball() {
+        let mut scene = Scene::new(700,400,43);
+        scene.set_layout(&[]);
+        scene.stacks.push(Stack::ball(84.0,170.0,12.0,true));
+        scene.gesture(Pointer{x:110.0,y:162.0,dx:26.0,visible:true,down:true,..Pointer::default()},1.0/60.0);
+        scene.gesture(Pointer{x:134.0,y:162.0,dx:24.0,visible:true,release:true,..Pointer::default()},1.0/60.0);
+        assert!(scene.stacks[0].thrown);
+        assert!(scene.stacks[0].vx>500.0 && scene.stacks[0].vy<0.0);
+        scene.stacks.clear();
+        scene.stacks.push(Stack::ball(126.0,177.0,12.0,true));
+        scene.gesture(Pointer{x:127.0,y:170.0,dx:1.0,visible:true,down:true,..Pointer::default()},1.0/60.0);
+        scene.gesture(Pointer{x:128.0,y:170.0,dx:1.0,visible:true,release:true,..Pointer::default()},1.0/60.0);
+        assert!(!scene.stacks[0].thrown);
+        assert!(!scene.stacks[0].held);
+    }
+
+    #[test]
+    fn flying_ball_breaks_a_snowman_and_removes_its_garland() {
+        let mut scene = Scene::new(720,420,439);
+        scene.set_layout(&[]);
+        scene.studio_snowman(300.0,419.0,1);
+        scene.studio_snowman(448.0,419.0,1);
+        assert_eq!(scene.garlands().count(),1);
+        let mut ball = Stack::ball(238.0,370.0,13.0,false);
+        ball.thrown = true;
+        ball.vx = 940.0;
+        scene.stacks.push(ball);
+        scene.move_projectiles(0.10);
+        assert_eq!(scene.stacks.len(),1);
+        assert_eq!(scene.stacks[0].x,448.0);
+        assert_eq!(scene.garlands().count(),0);
+        assert_eq!(scene.chunks.len(),40);
+    }
+
+    #[test]
+    fn window_edge_intercepts_a_fast_snowball_before_the_snowman() {
+        let mut scene = Scene::new(720,420,452);
+        let window = Obstacle::new(28,Rect::new(254,180,405,380),Ledge::Window).rounded(10);
+        scene.set_layout(&[window]);
+        scene.studio_snowman(355.0,419.0,1);
+        let mut ball = Stack::ball(191.0,370.0,12.0,false);
+        ball.thrown = true;
+        ball.vx = 1020.0;
+        scene.stacks.push(ball);
+        scene.move_projectiles(0.10);
+        assert_eq!(scene.stacks.len(),1);
+        assert_eq!(scene.stacks[0].count,3);
+        assert_eq!(scene.chunks.len(),10);
+        assert!(scene.chunks.iter().all(|chunk|chunk.x<window.rect.x0 as f32));
+    }
+
+    #[test]
+    fn rounding_distinguishes_a_corner_brush_from_an_impact() {
+        let window = Obstacle::new(19,Rect::new(50,50,175,140),Ledge::Window).rounded(16);
+        assert!(window_impact(window,(30.0,43.0),(52.0,43.0),7.0).is_none());
+        assert!(window_impact(window,(30.0,43.0),(80.0,43.0),8.0).is_some());
+        assert!(window_impact(window,(20.0,85.0),(150.0,85.0),8.0).is_some());
     }
 }

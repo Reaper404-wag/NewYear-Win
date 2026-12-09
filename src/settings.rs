@@ -2,19 +2,26 @@
 pub struct Effects {
     pub tracks: bool,
     pub gusts: bool,
+    pub garlands: bool,
+    pub throws: bool,
 }
 
 impl Default for Effects {
     fn default() -> Self {
-        Self { tracks:true, gusts:true }
+        Self { tracks:true, gusts:true, garlands:true, throws:true }
     }
+}
+
+#[cfg(windows)]
+pub fn user_directory() -> Option<std::path::PathBuf> {
+    std::env::var_os("LOCALAPPDATA")
+        .map(|dir|std::path::PathBuf::from(dir).join("DesktopSnow"))
 }
 
 #[cfg(windows)]
 impl Effects {
     fn path() -> Option<std::path::PathBuf> {
-        std::env::var_os("LOCALAPPDATA")
-            .map(|dir|std::path::PathBuf::from(dir).join("DesktopSnow").join("settings.conf"))
+        user_directory().map(|directory|directory.join("settings.conf"))
     }
 
     fn parse(text: &str) -> Self {
@@ -29,6 +36,8 @@ impl Effects {
             match key.trim() {
                 "tracks" => settings.tracks = enabled,
                 "gusts" => settings.gusts = enabled,
+                "garlands" => settings.garlands = enabled,
+                "throws" => settings.throws = enabled,
                 _ => {}
             }
         }
@@ -47,7 +56,10 @@ impl Effects {
         let directory = path.parent().expect("settings path has a parent");
         std::fs::create_dir_all(directory)?;
         let temporary = path.with_extension(format!("{}.tmp",std::process::id()));
-        std::fs::write(&temporary,format!("tracks={}\ngusts={}\n",self.tracks,self.gusts))?;
+        std::fs::write(&temporary,format!(
+            "tracks={}\ngusts={}\ngarlands={}\nthrows={}\n",
+            self.tracks,self.gusts,self.garlands,self.throws,
+        ))?;
         if let Err(error) = std::fs::rename(&temporary,&path) {
             let _ = std::fs::remove_file(temporary);
             return Err(error);
@@ -62,7 +74,9 @@ mod tests {
 
     #[test]
     fn switches_load_independently_and_invalid_values_use_defaults() {
-        assert_eq!(Effects::parse("tracks=false\ngusts=true\n"),Effects{tracks:false,gusts:true});
-        assert_eq!(Effects::parse("tracks=unknown\ngusts=false\n"),Effects{tracks:true,gusts:false});
+        assert_eq!(Effects::parse("tracks=false\ngusts=true\n"),Effects{tracks:false,..Effects::default()});
+        assert_eq!(Effects::parse("tracks=unknown\ngusts=false\n"),Effects{gusts:false,..Effects::default()});
+        assert_eq!(Effects::parse("garlands=false\nthrows=false\n"),
+                   Effects{garlands:false,throws:false,..Effects::default()});
     }
 }

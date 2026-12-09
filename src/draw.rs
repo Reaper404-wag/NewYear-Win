@@ -261,6 +261,9 @@ pub fn snow(canvas: &mut Canvas<'_>, scene: &Scene) {
             }
         }
     }
+    for (left,right) in scene.garlands() {
+        draw_garland(canvas,left,right,scene.clock);
+    }
     for stack in &scene.stacks {
         draw_stack(canvas,stack,scene.gust,scene.clock);
     }
@@ -296,6 +299,29 @@ pub fn snow(canvas: &mut Canvas<'_>, scene: &Scene) {
             let color = if radius>1.3 { [231,244,255] } else { [195,221,247] };
             canvas.oval(x,y,radius,radius*0.91,color,a);
         }
+    }
+}
+
+fn draw_garland(canvas: &mut Canvas<'_>,left: (f32,f32),right: (f32,f32),clock: f32) {
+    let length = right.0-left.0;
+    let sag = (length*0.115).clamp(4.0,18.0);
+    let at = |t: f32| (left.0+length*t,left.1+(right.1-left.1)*t+4.0*sag*t*(1.0-t));
+    let segments = ((length/12.0).ceil() as usize).clamp(4,16);
+    for i in 0..segments {
+        canvas.line(at(i as f32/segments as f32),at((i+1) as f32/segments as f32),
+                    1.65,[47,50,45],245);
+    }
+    let bulbs = ((length/16.0).round() as usize).clamp(3,10);
+    let colors = [[255,183,91],[255,126,77],[255,219,128]];
+    for i in 0..bulbs {
+        let t = (i+1) as f32/(bulbs+1) as f32;
+        let (x,y) = at(t);
+        let color = colors[i%colors.len()];
+        let glow = (76.0+(clock*1.8+i as f32*1.1).sin()*16.0) as u8;
+        canvas.oval(x,y+3.1,5.3,5.3,color,glow);
+        canvas.line((x,y),(x,y+2.7),1.2,[65,55,43],250);
+        canvas.oval(x,y+3.7,1.9,2.4,color,253);
+        canvas.oval(x-0.42,y+3.0,0.65,0.74,[255,246,209],247);
     }
 }
 
