@@ -9,7 +9,13 @@
 </p>
 
 <p align="center">
-  <img src="docs/media/desktop-snow.gif" width="900" alt="Снег на рабочем столе, снегоочиститель, снежок и рассыпающийся снеговик">
+  <b>1.</b> Скачайте ZIP &nbsp;·&nbsp;
+  <b>2.</b> ПКМ по ZIP → <b>Извлечь всё</b> &nbsp;·&nbsp;
+  <b>3.</b> В распакованной папке откройте <code>Desktop Snow.exe</code>
+</p>
+
+<p align="center">
+  <img src="docs/media/desktop-snow.gif" width="900" alt="Снег и снеговик на реальном рабочем столе. Содержимое окон размыто">
 </p>
 
 <p align="center">
